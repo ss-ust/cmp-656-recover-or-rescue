@@ -1,0 +1,217 @@
+\documentclass[conference,a4paper]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+\hyphenation{re-tag-ging char-ac-ter-iza-tion pseudo-code}
+\input{numbers.tex}
+\graphicspath{{../figs/}}
+
+\begin{document}
+
+\title{Recover or Expose? Modeling the Security Impact\\ of Repeated Attempts on ARM MTE}
+
+\author{\IEEEauthorblockN{Süleyman Sertaç Üst \qquad Yasin Arslan}
+\IEEEauthorblockA{Department of Computer Engineering, Hacettepe University, Ankara, Türkiye\\
+CMP656 Term Project Report}}
+
+\maketitle
+
+\begin{abstract}
+ARM's Memory Tagging Extension (MTE) detects use-after-free and out-of-bounds accesses by comparing a 4-bit pointer tag with a 4-bit memory tag, so it is a probabilistic defense. A fault-recovery mechanism that keeps tag checking enabled but lets a faulting component try again gives an attacker more chances to hit a matching tag. We quantify this cost without implementing kernel recovery. A user-space AArch64 program running under QEMU measures the tags produced by the \texttt{IRG} instruction and runs an end-to-end retry experiment in which a stale pointer is dereferenced after each re-tagging and real synchronous tag-check faults are counted. The common $1/N$ assumption does not hold for QEMU: with the default Linux user configuration ($N{=}15$ allowed tags) the next tag equals the previous one with probability \PsameFifteen{} instead of $1/15$, a factor of \RatioFifteen. We show that this follows exactly from the Arm pseudocode for tag generation, which QEMU implements, derive a closed form for all $N$, and confirm it on 11 masks. An exact Markov model of the generator matches \ETwoTrials{} end-to-end trials per policy. The immediately repeated attempt is the most dangerous one; excluding the previous tag removes this spike but leaves the cumulative risk almost unchanged, so the number of permitted attempts, not the tag policy, bounds the exposure. All results are for emulated user-space tags; kernel allocators and real hardware are not measured.
+\end{abstract}
+
+\begin{IEEEkeywords}
+ARM MTE, memory tagging, IRG, QEMU, use-after-free, fault recovery, fault budget, security modeling
+\end{IEEEkeywords}
+
+\section{Introduction}
+Memory-safety errors remain the dominant source of severe vulnerabilities in C and C++ code~\cite{serebryany}. ARM MTE~\cite{armarm} attaches a 4-bit \emph{allocation tag} to every 16-byte granule of memory and a 4-bit \emph{logical tag} to the top byte of every pointer. Loads and stores compare the two; a mismatch raises a tag-check fault. When memory is freed and reallocated with a new tag, a stale pointer that still carries the old tag is detected---unless the new tag happens to equal the old one. MTE is therefore a probabilistic mitigation, and its usual security argument is that an attacker succeeds with probability about $1/N$ per attempt, where $N$ is the number of usable tags, and that a detected attempt ends the attack~\cite{serebryany,projectzero}.
+
+This project is motivated by S.~S.~Üst's M.Sc.\ thesis on recovering from faults in MTE-protected Linux device drivers. Today a kernel tag-check fault is reported by KASAN and the kernel may panic~\cite{kasan}; recovery would instead keep the system running, as earlier driver-recovery work did for other fault types~\cite{nooks,shadow}. Recovery, however, may give an attacker who can trigger the same bug again further attempts. The question of this course project is narrower and security-oriented: \emph{if recovery permits $k$ attempts while tag checking stays enabled, how likely is it that at least one stale access goes undetected?}
+
+The naive answer, $1-(1-1/N)^k$, assumes independent, uniformly random tags. We test that assumption on the tag generator we can actually run, the \texttt{IRG} instruction in QEMU, and find it is wrong in a way that matters most at small $k$. Our contributions are:
+\begin{enumerate}
+\item A measurement of \texttt{IRG} under QEMU for 11 allowed-tag set sizes, showing that the probability of an immediate tag repeat is $(\lfloor 15/N\rfloor+1)/16$ rather than $1/N$, and an explanation from the Arm pseudocode, which QEMU implements and which makes the tag sequence deterministic with period \Period.
+\item An end-to-end retry experiment that counts real synchronous tag-check faults (\ETwoTrials{} trials for each of three configurations) and measures the cumulative probability of an undetected stale access as a function of the attempt budget $k$.
+\item An exact Markov model of the generator that reproduces these measurements, and a comparison of a plain policy, an exclude-previous-tag policy and the uniform baseline, with the resulting fault budgets.
+\end{enumerate}
+Throughout, we separate what is \emph{measured} (QEMU user-space \texttt{IRG} and tag checks), what is \emph{modeled} (retry policies) and what is \emph{not measured} (kernel allocators, real hardware, complete exploits).
+
+\section{Background}
+\subsection{Tags, \texttt{IRG} and \texttt{STG}}
+\texttt{IRG Xd, Xn, Xm} (Insert Random Tag) copies pointer \texttt{Xn} to \texttt{Xd} with a newly chosen logical tag. The tag is drawn from the values not excluded by the 16-bit mask \texttt{GCR\_EL1.Exclude} or by the extra mask in \texttt{Xm}. \texttt{STG} writes the pointer's tag into the granule's allocation tag. In Linux user space, a process enables MTE with \texttt{prctl(PR\_SET\_TAGGED\_ADDR\_CTRL)}, choosing synchronous or asynchronous checking and an \emph{include} mask of allowed tags; memory must be mapped with \texttt{PROT\_MTE}~\cite{linuxmte}. The Linux documentation example uses the include mask \texttt{0xfffe}, which excludes tag 0, so $N=15$; we call this the default configuration. A synchronous fault is delivered as \texttt{SIGSEGV} with \texttt{si\_code = SEGV\_MTESERR}.
+
+\subsection{How the architecture chooses a tag}
+The Arm architecture~\cite{armarm} defines tag generation through two registers. \texttt{RGSR\_EL1} holds a 16-bit \texttt{SEED} and the previously generated \texttt{TAG}; \texttt{GCR\_EL1.RRND} selects whether the choice is the architecture's deterministic algorithm (\texttt{RRND=0}) or an \textsc{implementation defined} random source (\texttt{RRND=1}). In the deterministic case, \texttt{RandomTag} advances a 16-bit linear-feedback shift register (LFSR) four times and returns a 4-bit \emph{offset}. \texttt{ChooseNonExcludedTag} then starts from the previous tag and steps forward over allowed values (Algorithm~\ref{alg:choose}). Two properties follow directly. First, offset 0 returns the previous tag itself if it is allowed. Second, an offset of $o$ advances $o$ allowed tags around a cycle of length $N$, so every offset that is a multiple of $N$ also returns to the previous tag.
+
+\begin{algorithm}[t]
+\caption{ChooseNonExcludedTag (Arm pseudocode as implemented in QEMU 8.2.2~\cite{qemusrc})}
+\label{alg:choose}
+\begin{algorithmic}[1]
+\Require previous tag $t$, offset $o\in[0,15]$, exclude mask $E$
+\If{$E = \texttt{0xffff}$} \Return 0 \EndIf
+\If{$o = 0$}
+  \While{$t \in E$} $t \gets (t+1) \bmod 16$ \EndWhile
+\Else
+  \Repeat
+    \Repeat\ $t \gets (t+1) \bmod 16$ \Until{$t \notin E$}
+    \State $o \gets o-1$
+  \Until{$o = 0$}
+\EndIf
+\State \Return $t$
+\end{algorithmic}
+\end{algorithm}
+
+Linux v6.12 sets \texttt{RRND=1} for both user space and the kernel. The kernel source notes that ``\texttt{RRND=1}'' may be ``implemented the same way as \texttt{RRND=0}'' and therefore seeds \texttt{RGSR\_EL1}~\cite{linuxsrc}. QEMU makes exactly this \textsc{implementation defined} choice: even with \texttt{RRND=1} it ``continue[s] to use the deterministic algorithm'' and only forces a non-zero seed~\cite{qemusrc}. Arm itself describes the deterministic \texttt{ChooseNonExcludedTag} algorithm as biased and intended for debugging, and lists an open erratum for the Cortex-A320 in which \texttt{IRG} is also biased with \texttt{RRND=1} for certain exclusion masks~\cite{a320errata}.
+
+\section{Threat Model and Scope}
+We consider a local attacker who can repeatedly trigger a known use-after-free. The attacker keeps a stale pointer whose tag is fixed; after each fault, a hypothetical recovery mechanism frees and re-tags the object and lets the attacker try again. Tag checking remains enabled throughout. An attempt \emph{succeeds} if the stale tag equals the current allocation tag, so the access is not detected. This is a necessary condition for exploitation, not a working exploit. The \emph{fault budget} $k$ is the total number of attempts the system allows; $k=1$ is the fail-stop baseline.
+
+Out of scope are in-kernel recovery, kernel allocators (\texttt{kmalloc}, KASAN), real exploits, tag-leaking side channels such as TikTag~\cite{tiktag}, and hardware measurements. We do not implement or test recovery.
+
+\section{Methodology}
+\subsection{Platform}
+All experiments run in QEMU~8.2.2 Linux user-mode emulation (\texttt{qemu-aarch64}) with its default \texttt{max} CPU, which implements MTE. The test program is C, compiled with GCC~13.3 using \texttt{-march=armv8.5-a+memtag -O2 -static}; \texttt{IRG} and \texttt{STG} are issued through inline assembly. Each process enables synchronous tag checking with a chosen include mask. A full run of all experiments takes about 13\,s on a laptop-class host.
+
+\subsection{E1: tag-sequence measurement}
+We use 11 allowed-set sizes, $N\in\{16,15,14,12,10,8,6,5,4,3,2\}$. For each, we take the include mask of tags $1..N$ (all 16 tags for $N{=}16$), run 10 independent processes and record 100{,}000 consecutive \texttt{IRG} outputs each. We report the per-tag frequency, the number of distinct tags, the probability that a tag equals its predecessor ($P_\text{same}$) with a 95\% Wilson interval, and, for $N{=}15$, the distribution of the cyclic distance between consecutive tags. A separate 600{,}000-tag sequence ($N{=}15$) is used to find the period.
+
+\subsection{E2: end-to-end retry experiment}
+Each trial (i) tags a granule with \texttt{IRG}/\texttt{STG} and keeps the pointer as the stale pointer; then, for attempts $i=1,2,\dots$, (ii) re-tags the granule with a fresh \texttt{IRG}/\texttt{STG}, as a reallocation would, and (iii) dereferences the stale pointer inside a \texttt{sigsetjmp} region. A tag-check fault is caught by a \texttt{SIGSEGV} handler that verifies \texttt{si\_code = SEGV\_MTESERR} and returns with \texttt{siglongjmp}. The first attempt that does not fault is recorded as the trial's first bypass. Two policies are compared: \emph{plain} (\texttt{Xm}=0) and \emph{exclude-previous}, where the fresh \texttt{IRG} excludes the granule's current tag through \texttt{Xm}. We run $N{=}15$ with both policies and $N{=}16$ with the plain policy, each as 10 processes $\times$ 5{,}000 trials with a cap of 500 attempts. Trials within a process share one generator stream, as allocations in a real system would. No trial reached the cap, and no fault other than \texttt{SEGV\_MTESERR} occurred.
+
+\subsection{Models}
+\emph{Uniform.} Tags are independent and uniform over the $N$ allowed values (over $N{-}1$ values for exclude-previous). The first-bypass probability for plain retries is $1-(1-1/N)^k$.
+
+\emph{Exact generator model.} Over one LFSR period every non-zero 4-bit offset occurs 4{,}096 times and offset 0 occurs 4{,}095 times. Treating the offset as drawn from this distribution, and applying Algorithm~\ref{alg:choose}, gives a Markov chain over (current tag, stale tag). We compute the first-bypass distribution exactly by dynamic programming, averaging over the initial tag, for both policies. In particular,
+\begin{equation}
+P_\text{same}(N)=\frac{4095+4096\lfloor 15/N\rfloor}{65535}\approx\frac{\lfloor 15/N\rfloor+1}{16},
+\label{eq:psame}
+\end{equation}
+because the previous tag is returned for offset 0 and for every non-zero offset that is a multiple of $N$. For $N=16$ this gives $1/16$, but for $N=15$ it gives $2/16$.
+
+\section{Results}
+\subsection{E1: \texttt{IRG} is uniform but not independent}
+For every $N$, all $N$ allowed tags appeared and the marginal frequencies were uniform (for $N{=}15$, between 0.0662 and 0.0671 against $1/15=0.0667$). Repeats were not. Table~\ref{tab:e1} and Fig.~\ref{fig:psame} show that the measured $P_\text{same}$ matches (\ref{eq:psame}) for all 11 masks, within the 95\% interval, and departs from $1/N$ whenever $N$ does not divide 16. The effect is largest for the default $N{=}15$: \PsameFifteen{} [\PsameFifteenLo, \PsameFifteenHi] against $0.0667$.
+
+\begin{table}[t]
+\centering
+\caption{E1: probability that \texttt{IRG} repeats the previous tag ($\approx$1M transitions per $N$)}
+\label{tab:e1}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}rcccccc@{}}
+\toprule
+$N$ & Measured & 95\% CI & Eq.~(\ref{eq:psame}) & $1/N$ & Ratio \\
+\midrule
+\csname @@input\endcsname tab_e1.tex
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_psame.pdf}
+\caption{Probability that the next \texttt{IRG} tag equals the previous one. Markers: measurement with 95\% CI; solid: Eq.~(\ref{eq:psame}); dashed: the naive $1/N$.}
+\label{fig:psame}
+\end{figure}
+
+For $N{=}15$ the cyclic distance between consecutive tags is 0 with probability \OffZero{} and each of the other 14 distances occurs with probability \OffMin--\OffMax, i.e.\ $1/16$: the extra mass at distance 0 comes from offset 15 wrapping around a 15-tag cycle. The tag sequence is periodic with period exactly \Period{} ($2^{16}-1$), the period of the LFSR, so once the generator state is known all future tags are predictable.
+
+\subsection{E2: cumulative bypass probability}
+Table~\ref{tab:e2} and Fig.~\ref{fig:cum} give the probability that at least one of the first $k$ attempts goes undetected. With the plain policy and $N{=}15$, a single attempt---the fail-stop case---already bypasses MTE with probability \PlainKOne{} (model \PlainKOneModel), close to twice the $1/15$ that the uniform model predicts. After the first attempt the per-attempt hazard falls to about $1/16$ (measured \PlainHazTwoToThirty{} for attempts 2--30; Fig.~\ref{fig:hazard}), lower than $1/15$, so the uniform curve catches up around $k\approx10$ and the mean number of attempts to the first bypass is \PlainMean{} (model 15.0, uniform 15.0). The excess risk is therefore concentrated in the first few attempts, which are exactly the ones a small recovery budget permits.
+
+The exclude-previous policy makes the first attempt safe by construction (no bypass in \ETwoTrials{} trials), because the stale tag is the current tag. From the second attempt on, its hazard is about $1/14$ (measured \ExclHazTwoToThirty{}), as expected with one of 15 tags excluded. Its cumulative curve is below the plain policy for small $k$ but crosses it near $k\approx10$; the mean attempts to bypass is \ExclMean, essentially the same as for the plain policy. With all 16 tags allowed the generator behaves like the uniform model (\SixteenKOne{} at $k=1$, mean \SixteenMean).
+
+\begin{table}[t]
+\centering
+\caption{E2: probability of at least one undetected stale access within $k$ attempts (meas.\ = measured, 50{,}000 trials each; mod.\ = exact model)}
+\label{tab:e2}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}r cc cc cc c@{}}
+\toprule
+ & \multicolumn{2}{c}{$N{=}15$ plain} & \multicolumn{2}{c}{$N{=}15$ excl.-prev.} & \multicolumn{2}{c}{$N{=}16$ plain} & Uniform \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(l){8-8}
+$k$ & meas. & mod. & meas. & mod. & meas. & mod. & $N{=}15$ \\
+\midrule
+\csname @@input\endcsname tab_e2.tex
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_cumulative.pdf}
+\caption{Cumulative probability of an undetected stale access versus fault budget $k$ ($N{=}15$). Lines: models; markers: E2 measurements.}
+\label{fig:cum}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig3_hazard.pdf}
+\caption{Per-attempt bypass probability (hazard) given no earlier bypass, $N{=}15$. The plain policy has a spike at attempt 1; exclude-previous has none but a slightly higher hazard afterwards.}
+\label{fig:hazard}
+\end{figure}
+
+The exact model agrees with the measurements across the whole range (Table~\ref{tab:e2}). The Wilson intervals in our analysis assume independent trials, but trials are not independent: within a process they consume one deterministic tag stream, so these intervals understate the spread, and in some runs they exclude the model at individual $k$ by a fraction of a percentage point. The model lies inside the range of the 10 per-process estimates at every tabulated $k$, and an independent re-run of the full pipeline on a second machine reproduced all E1 values and the fault budgets of Table~\ref{tab:budget}.
+
+\subsection{Fault budgets}
+Table~\ref{tab:budget} turns the curves into budgets: the largest $k$ whose cumulative bypass probability stays at or below a target. With the plain policy no budget, not even fail-stop, keeps the risk at 10\% for $N{=}15$, while the uniform model would allow one attempt. Every budget is one attempt smaller than the uniform model suggests. Exclude-previous recovers the budgets of the uniform model but does not increase them further.
+
+\begin{table}[t]
+\centering
+\caption{Largest fault budget $k$ with cumulative bypass probability $\le$ target ($N{=}15$; measured, equal to the exact model)}
+\label{tab:budget}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Target & Plain & Uniform model & Excl.-prev. \\
+\midrule
+10\% & \BudPlainTen & \BudUnifTen & \BudExclTen \\
+25\% & \BudPlainTwentyFive & \BudUnifTwentyFive & \BudExclTwentyFive \\
+50\% & \BudPlainFifty & \BudUnifFifty & \BudExclFifty \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion and Limitations}
+\emph{What the results mean for recovery.} Three points carry over to a recovery design. First, the riskiest attempt is the immediate retry, because the generator repeats the previous tag twice as often as $1/N$ when $N$ does not divide 16. Second, excluding the previous tag is a cheap fix for this spike and should be the default for any re-tagging that follows a fault. Third, no tag policy changes the long-run picture: about one bypass per $N$ attempts. The real control is the fault budget, and with 15 tags even a budget of 3 attempts gives roughly a 23\% chance of an undetected access. A recovery mechanism should therefore count faults per bug site or per component and fall back to fail-stop after a small number, rather than retry indefinitely.
+
+\emph{Single attempt versus repeated attempts.} Arm classifies the Cortex-A320 \texttt{IRG} bias as a minor erratum with no practical security impact and no workaround required~\cite{a320errata}. For a single attempt this is plausible: in the deterministic algorithm we measured, the single-attempt detection rate for $N{=}15$ drops from about 93\% to about 87\%. Our results show that the assessment depends on the attack model. Once a recovery mechanism permits repeated attempts, the bias concentrates the risk in the immediate retry and shifts every fault budget, so a bias that is minor for fail-stop systems becomes a design parameter for recovery-oriented ones. We have not measured the magnitude of the A320 bias.
+
+\emph{Determinism.} The sequence is a function of a 16-bit LFSR state. An attacker who learns a few consecutive tags (for example through a side channel such as TikTag~\cite{tiktag}) can predict later tags and choose when to attempt; the average-case numbers above then no longer bound the risk. This applies wherever the deterministic algorithm is used.
+
+\emph{Limitations.} All measurements come from QEMU user-mode emulation. Whether a particular CPU implements \texttt{RRND=1} with a true random source or with the deterministic algorithm is \textsc{implementation defined}; the Linux comment quoted above allows for the latter, but we did not measure any hardware. We measured user-space \texttt{IRG} only. The kernel's KASAN hardware-tag mode also obtains tags with \texttt{IRG}, but it uses its own exclude mask and allocator policies; that our results transfer to \texttt{kmalloc} is a hypothesis, not a finding. A tag match is a necessary condition for exploiting a use-after-free, not a working exploit. Finally, the model assumes the attacker's stale tag is fixed and that every attempt causes exactly one re-tagging; real allocators may re-tag more often or reuse memory less predictably.
+
+\emph{Future work.} The thesis will repeat E1 and E2 on MTE-capable hardware (a Radxa Orion O6N board) and extend them to kernel allocations and an actual driver-recovery prototype, where the fault budget can be enforced and measured.
+
+\section{Related Work}
+Serebryany \emph{et al.}~\cite{serebryany} introduced the case for hardware memory tagging and its probabilistic detection model. Project Zero analysed MTE as deployed in the Linux kernel and its practical limits~\cite{projectzero}. TikTag~\cite{tiktag} leaks MTE tags through speculative execution, which removes the guessing that our model assumes. IUBIK~\cite{iubik} and Sfitag~\cite{sfitag} use MTE for isolation inside the kernel, and HAKC~\cite{hakc} uses ARM pointer authentication and MTE to compartmentalize the Linux kernel; these works treat a tag fault as a terminal event. Closest to our question, Xie \emph{et al.}~\cite{beyondtag} discuss crash-recovery-based tag probing, in which a server that restarts crashed workers lets an attacker probe tags repeatedly; they do not model the success probability of repeated attempts or consider bias in hardware tag generation. Nooks~\cite{nooks} and shadow drivers~\cite{shadow} showed that device-driver failures can be isolated and recovered from transparently. Our work sits between these lines: it asks what MTE's probabilistic guarantee is worth once recovery is added.
+
+\section{Conclusion}
+The tag generator that QEMU provides, and that the Arm architecture defines for its deterministic mode, produces uniform tags that are not independent: with the common 15-tag configuration an immediate retry repeats the previous tag with probability $1/8$, not $1/15$. Measurements of 50{,}000 end-to-end retry trials per configuration match an exact model of this generator. For recovery-oriented MTE systems this means that the first retry deserves special care, that excluding the previous tag removes the spike but not the risk, and that a small, enforced fault budget is the only effective bound. Whether real hardware behaves the same way is the next question the thesis will answer. Code and data are available at \url{https://github.com/ss-ust/cmp-656-recover-or-rescue}.
+
+\begin{thebibliography}{00}\footnotesize
+\bibitem{serebryany} K. Serebryany, E. Stepanov, A. Shlyapnikov, V. Tsyrklevich, and D. Vyukov, ``Memory tagging and how it improves C/C++ memory safety,'' arXiv:1802.09517, 2018.
+\bibitem{armarm} Arm Ltd., \emph{Arm Architecture Reference Manual for A-profile Architecture}, DDI 0487.
+\bibitem{linuxmte} The Linux Kernel Documentation, ``Memory Tagging Extension (MTE) in AArch64 Linux.'' [Online]. Available: \url{https://docs.kernel.org/arch/arm64/memory-tagging-extension.html}
+\bibitem{kasan} The Linux Kernel Documentation, ``Kernel Address Sanitizer (KASAN).'' [Online]. Available: \url{https://docs.kernel.org/dev-tools/kasan.html}
+\bibitem{linuxsrc} Linux kernel v6.12 source, \texttt{arch/arm64/kernel/mte.c} and \texttt{arch/arm64/include/asm/sysreg.h}.
+\bibitem{qemusrc} QEMU v8.2.2 source, \texttt{target/arm/tcg/mte\_helper.c}.
+\bibitem{projectzero} M. Brand, ``MTE as implemented, part 3: The kernel,'' Google Project Zero blog, Aug. 2023.
+\bibitem{tiktag} J. Kim, J. Park, S. Roh, J. Chung, Y. Lee, T. Kim, and B. Lee, ``TikTag: Breaking ARM's memory tagging extension with speculative execution,'' arXiv:2406.08719, 2024.
+\bibitem{iubik} M. Momeu, A. J. Gaidis, J. von der Heidt, and V. P. Kemerlis, ``IUBIK: Isolating user bytes in commodity operating system kernels via memory tagging extensions,'' in \emph{Proc. IEEE Symp. Security and Privacy}, 2025.
+\bibitem{sfitag} J. Seo, J. You, Y. Cho, Y. Cho, D. Kwon, and Y. Paek, ``Sfitag: Efficient software fault isolation with memory tagging for ARM kernel extensions,'' in \emph{Proc. ACM ASIA CCS}, 2023, doi:10.1145/3579856.3590341.
+\bibitem{hakc} D. McKee, Y. Giannaris, C. Ortega Pérez, H. Shrobe, M. Payer, H. Okhravi, and N. Burow, ``Preventing kernel hacks with HAKC,'' in \emph{Proc. NDSS}, 2022.
+\bibitem{nooks} M. M. Swift, B. N. Bershad, and H. M. Levy, ``Improving the reliability of commodity operating systems,'' in \emph{Proc. ACM SOSP}, 2003.
+\bibitem{shadow} M. M. Swift, M. Annamalai, B. N. Bershad, and H. M. Levy, ``Recovering device drivers,'' in \emph{Proc. USENIX OSDI}, 2004.
+\bibitem{a320errata} Arm Ltd., ``Arm Cortex-A320 Software Developer Errata Notice,'' SDEN-2877630, Issue 06, Sep. 2026, erratum 3716603.
+\bibitem{beyondtag} M. Xie, J. Fu, Y. Lin, C. Luo, H. Wu, and G. Peng, ``Beyond tag collision: Cluster-based memory management for tag-based sanitizers,'' in \emph{Proc. ACM CCS}, 2025.
+\end{thebibliography}
+
+\end{document}

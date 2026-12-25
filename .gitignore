@@ -1,0 +1,9 @@
+mte_lab
+results/raw/
+qemu82/
+*.deb
+report/*.aux
+report/*.log
+report/*.out
+report/*.pdf
+__pycache__/
